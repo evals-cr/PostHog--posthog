@@ -241,3 +241,46 @@ class TestCohortPropertyAccessControl(APIBaseTest):
         response = self._create(_filters(criterion))
 
         self._assert_refused(response, "'earner visits'", in_detail)
+
+    def test_behavioral_criterion_on_an_action_whose_step_filters_on_an_unreadable_cohort(self):
+        self._restrict("salary", PropertyDefinition.Type.PERSON)
+        earners = Cohort.objects.create(team=self.team, name="earners", filters=_filters(SALARY))
+        action = create_action(
+            team_id=self.team.pk,
+            name="earner visits",
+            steps_json=[{"event": "$pageview", "properties": [_includes(earners)]}],
+        )
+        on_action = {
+            "key": action.id,
+            "type": "behavioral",
+            "value": "performed_event",
+            "event_type": "actions",
+            "time_value": 30,
+            "time_interval": "day",
+        }
+
+        response = self._create(_filters(on_action))
+
+        self._assert_refused(response, "'earners'", "salary")
+
+    def test_delete_sending_criteria_that_include_a_deleted_cohort(self):
+        self._restrict("salary", PropertyDefinition.Type.PERSON)
+        hidden = Cohort.objects.create(team=self.team, name="earners", filters=_filters(SALARY), deleted=True)
+        cohort = Cohort.objects.create(team=self.team, name="cohort", filters=_filters(PLAN))
+        body = self.client.get(f"/api/projects/{self.team.id}/cohorts/{cohort.pk}/").json()
+        body["filters"] = _filters(PLAN, _includes(hidden))
+
+        response = self._patch(cohort, {**body, "deleted": True})
+
+        self._assert_refused(response, "'earners'", "salary")
+
+    def test_create_with_a_legacy_groups_payload_the_member_cannot_read(self):
+        self._restrict("salary", PropertyDefinition.Type.PERSON)
+
+        response = self.client.post(
+            f"/api/projects/{self.team.id}/cohorts/",
+            {"name": "new cohort", "groups": [{"properties": [SALARY]}]},
+            format="json",
+        )
+
+        self._assert_refused(response, "salary")

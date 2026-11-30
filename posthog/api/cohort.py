@@ -123,6 +123,7 @@ from products.access_control.backend.facade.api import (
 from products.access_control.backend.facade.contracts import RestrictedPropertyNames
 from products.access_control.backend.facade.user_access_control import UserAccessControl
 from products.actions.backend.facade.api import get_actions
+from products.actions.backend.facade.contracts import Action as ActionContract
 from products.cdp.backend.filters import build_behavioral_event_expr
 from products.cohorts.backend.cohort_enablement import (
     RealtimeLimitReached,
@@ -1348,48 +1349,50 @@ def _definition_label(kind: str, name: str | None, pk: int) -> str:
     return f"{kind} '{name}' (ID {pk})" if name else f"{kind} with ID {pk}"
 
 
-def _action_criteria(properties: Iterable[Property], project_id: int) -> Iterator[tuple[str, list[Property]]]:
-    """The label and step criteria of each action that a behavioral criterion in `properties` matches."""
-    action_ids = {
-        action_id
-        for event_type, value, _ in _behavioral_event_references(properties)
-        if event_type == "actions" and (action_id := safe_int(value)) is not None
-    }
-    if not action_ids:
-        return
-    for matched_action in get_actions(action_ids=action_ids, project_id=project_id):
-        step_properties: list[Property] = []
-        for step in matched_action.steps:
-            if step.properties:
-                step_properties.extend(parse_property_group_data(step.properties).flat)
-            # A step's URL condition reads the $current_url event property.
-            if step.url:
-                step_properties.append(Property(key="$current_url", type="event", value=step.url))
-        yield _definition_label("Action", matched_action.name, matched_action.id), step_properties
+def _action_step_properties(action: ActionContract) -> list[Property]:
+    step_properties: list[Property] = []
+    for step in action.steps:
+        if step.properties:
+            step_properties.extend(parse_property_group_data(step.properties).flat)
+        # A step's URL condition reads the $current_url event property.
+        if step.url:
+            step_properties.append(Property(key="$current_url", type="event", value=step.url))
+    return step_properties
 
 
 def _referenced_criteria(properties: list[Property], team: Team) -> Iterator[tuple[str, list[Property]]]:
-    """The label and criteria of each action and dynamic cohort that `properties` uses, at any depth."""
-    all_properties = list(properties)
-    included_ids = {
-        cohort_id for prop in properties if prop.type == "cohort" and (cohort_id := safe_int(prop.value)) is not None
-    }
-    seen_cohorts: dict[int, CohortOrEmpty] = {}
-    checked_ids: set[int] = set()
-    # _validate_cohort_references has already refused a missing or deleted cohort.
-    for included in Cohort.objects.filter(team__project_id=team.project_id, deleted=False, pk__in=included_ids):
-        dependencies = get_all_cohort_dependencies(
-            included, seen_cohorts_cache=seen_cohorts, stop_traversal_at_static=True
-        )
-        for dependency in [included, *dependencies]:
+    """The label and criteria of each action and dynamic cohort that `properties` uses, at any depth.
+
+    A cohort's criteria can match actions, and an action's steps can filter on cohorts, so both are walked together.
+    """
+    checked_cohorts: set[int] = set()
+    checked_actions: set[int] = set()
+    pending = list(properties)
+    while pending:
+        current, pending = pending, []
+        cohort_ids = {
+            cohort_id for prop in current if prop.type == "cohort" and (cohort_id := safe_int(prop.value)) is not None
+        } - checked_cohorts
+        checked_cohorts |= cohort_ids
+        # A delete request can carry criteria that include a deleted cohort, so deleted cohorts are checked too.
+        for included in Cohort.objects.filter(team__project_id=team.project_id, pk__in=cohort_ids):
             # A static cohort's members are a stored list. Its criteria never run again.
-            if dependency.is_static or dependency.pk in checked_ids:
+            if included.is_static:
                 continue
-            checked_ids.add(dependency.pk)
-            dependency_properties = dependency.properties.flat
-            all_properties.extend(dependency_properties)
-            yield _definition_label("Cohort", dependency.name, dependency.pk), dependency_properties
-    yield from _action_criteria(all_properties, team.project_id)
+            cohort_properties = included.properties.flat
+            pending.extend(cohort_properties)
+            yield _definition_label("Cohort", included.name, included.pk), cohort_properties
+        action_ids = {
+            action_id
+            for event_type, value, _ in _behavioral_event_references(current)
+            if event_type == "actions" and (action_id := safe_int(value)) is not None
+        } - checked_actions
+        checked_actions |= action_ids
+        if action_ids:
+            for matched_action in get_actions(action_ids=action_ids, project_id=team.project_id):
+                step_properties = _action_step_properties(matched_action)
+                pending.extend(step_properties)
+                yield _definition_label("Action", matched_action.name, matched_action.id), step_properties
 
 
 def _restricted_property_error(detail: str) -> ValidationError:
@@ -2292,10 +2295,10 @@ class CohortSerializer(SearchMatchTypeSerializerMixin, serializers.ModelSerializ
         """Refuse criteria that filter on a person, group, or event property the member cannot read.
 
         A member who can't read a property could otherwise list the persons whose hidden value matches.
-        The check covers the actions the criteria match, the dynamic cohorts they include at any depth, and
-        the actions those cohorts match. A member can still save criteria that already use such a property
-        when the save leaves them unchanged, so a rename keeps working, and can remove every such property.
-        Any other change to those criteria is refused. A SQL expression filter can read any property, so a
+        The check covers the dynamic cohorts and actions the criteria reach, at any depth. A member can
+        still save criteria that already use such a property when the save leaves them unchanged, so a
+        rename keeps working, and can remove every such property. Any other change to those criteria is
+        refused. A SQL expression filter can read any property, so a
         member with any restriction can't add one.
         """
         instance = cast(Optional[Cohort], self.instance)
