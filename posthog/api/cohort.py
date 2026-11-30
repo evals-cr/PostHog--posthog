@@ -43,6 +43,7 @@ from posthog.hogql.database.schema.flag_evaluations import FLAG_EVALUATIONS_COMP
 from posthog.hogql.errors import TableAccessDeniedError
 from posthog.hogql.printer import prepare_ast_for_printing
 from posthog.hogql.property import PERSON_METADATA_FIELDS, property_to_expr
+from posthog.hogql.restricted_properties import PERSON_PROPERTY_CONTAINERS
 from posthog.hogql.visitor import TraversingVisitor
 
 from posthog.api.fields import LengthFirstListField
@@ -585,6 +586,11 @@ def _criteria_key(filters: Any) -> str:
     return json.dumps(_canonical_criteria(filters), sort_keys=True, default=str)
 
 
+def _same_criteria(incoming: Any, stored: Any) -> bool:
+    """Whether saving `incoming` over the stored filters leaves the criteria unchanged."""
+    return _criteria_key(incoming) == _criteria_key(_coerce_stored_filter_values(stored))
+
+
 def _criteria_edit_queues_behavioral_run(cohort: Cohort, previous_filters: Any) -> bool:
     """Whether saving the cohort's edited filters queues a behavioral backfill.
 
@@ -639,7 +645,7 @@ def _save_keeps_realtime_criteria(cohort: Cohort, filters: Any, will_be_static: 
         cohort.cohort_type == CohortType.REALTIME
         and not cohort.is_static
         and not will_be_static
-        and _criteria_key(filters) == _criteria_key(_coerce_stored_filter_values(cohort.filters))
+        and _same_criteria(filters, cohort.filters)
     )
 
 
@@ -1128,13 +1134,18 @@ def _flat_properties(filters: object) -> list[Property]:
     return parse_property_group_data(filters["properties"]).flat
 
 
-def _hidden_event_references(properties: Iterable[Property]) -> Iterator[tuple[str, Property]]:
+def _behavioral_event_references(properties: Iterable[Property]) -> Iterator[tuple[Any, Any, Property]]:
+    """The event type and the event or action that each behavioral criterion in `properties` names, sequence steps included."""
     for prop in properties:
-        if prop.type != "behavioral":
-            continue
-        for event_type, event in ((prop.event_type, prop.key), (prop.seq_event_type, prop.seq_event)):
-            if event_type == "events" and event in EVENTS_HIDDEN_IN_QUERY_BUILDERS:
-                yield str(event), prop
+        if prop.type == "behavioral":
+            yield prop.event_type, prop.key, prop
+            yield prop.seq_event_type, prop.seq_event, prop
+
+
+def _hidden_event_references(properties: Iterable[Property]) -> Iterator[tuple[str, Property]]:
+    for event_type, event, prop in _behavioral_event_references(properties):
+        if event_type == "events" and event in EVENTS_HIDDEN_IN_QUERY_BUILDERS:
+            yield str(event), prop
 
 
 # products/cohorts/frontend/criteria/flagCallCriterionProblem.ts copies the type, window and filter rules for the
@@ -1318,7 +1329,10 @@ def _unreadable_property_keys(properties: Iterable[Property], restricted: Restri
         elif prop.type == "group":
             names = restricted.group_property_names(prop.group_type_index)
         elif prop.type == "event":
-            names = restricted.event
+            # An event's $set and $set_once hold person properties.
+            names = restricted.event | {
+                f"{container}.{name}" for container in PERSON_PROPERTY_CONTAINERS for name in restricted.person
+            }
         else:
             continue
         if isinstance(prop.key, str | int) and property_key_overlaps_restriction(str(prop.key), names):
@@ -1336,13 +1350,11 @@ def _definition_label(kind: str, name: str | None, pk: int) -> str:
 
 def _action_criteria(properties: Iterable[Property], project_id: int) -> Iterator[tuple[str, list[Property]]]:
     """The label and step criteria of each action that a behavioral criterion in `properties` matches."""
-    action_ids: set[int] = set()
-    for prop in properties:
-        if prop.type != "behavioral":
-            continue
-        for event_type, value in ((prop.event_type, prop.key), (prop.seq_event_type, prop.seq_event)):
-            if event_type == "actions" and (action_id := safe_int(value)) is not None:
-                action_ids.add(action_id)
+    action_ids = {
+        action_id
+        for event_type, value, _ in _behavioral_event_references(properties)
+        if event_type == "actions" and (action_id := safe_int(value)) is not None
+    }
     if not action_ids:
         return
     for matched_action in get_actions(action_ids=action_ids, project_id=project_id):
@@ -1358,21 +1370,26 @@ def _action_criteria(properties: Iterable[Property], project_id: int) -> Iterato
 
 def _referenced_criteria(properties: list[Property], team: Team) -> Iterator[tuple[str, list[Property]]]:
     """The label and criteria of each action and dynamic cohort that `properties` uses, at any depth."""
-    yield from _action_criteria(properties, team.project_id)
+    all_properties = list(properties)
     included_ids = {
         cohort_id for prop in properties if prop.type == "cohort" and (cohort_id := safe_int(prop.value)) is not None
     }
-    if not included_ids:
-        return
+    seen_cohorts: dict[int, CohortOrEmpty] = {}
+    checked_ids: set[int] = set()
     # _validate_cohort_references has already refused a missing or deleted cohort.
     for included in Cohort.objects.filter(team__project_id=team.project_id, deleted=False, pk__in=included_ids):
-        for dependency in [included, *get_all_cohort_dependencies(included, stop_traversal_at_static=True)]:
+        dependencies = get_all_cohort_dependencies(
+            included, seen_cohorts_cache=seen_cohorts, stop_traversal_at_static=True
+        )
+        for dependency in [included, *dependencies]:
             # A static cohort's members are a stored list. Its criteria never run again.
-            if dependency.is_static:
+            if dependency.is_static or dependency.pk in checked_ids:
                 continue
+            checked_ids.add(dependency.pk)
             dependency_properties = dependency.properties.flat
+            all_properties.extend(dependency_properties)
             yield _definition_label("Cohort", dependency.name, dependency.pk), dependency_properties
-            yield from _action_criteria(dependency_properties, team.project_id)
+    yield from _action_criteria(all_properties, team.project_id)
 
 
 def _restricted_property_error(detail: str) -> ValidationError:
@@ -2282,7 +2299,7 @@ class CohortSerializer(SearchMatchTypeSerializerMixin, serializers.ModelSerializ
         member with any restriction can't add one.
         """
         instance = cast(Optional[Cohort], self.instance)
-        # A delete that sends new criteria still writes them, and a later restore calculates them.
+        # A delete that sends new criteria still writes them. A later restore calculates them.
         reactivating_static = self._reactivates_static_cohort(attrs)
         if not (reactivating_static or "filters" in attrs or "groups" in attrs):
             return
@@ -2296,16 +2313,14 @@ class CohortSerializer(SearchMatchTypeSerializerMixin, serializers.ModelSerializ
             return
         # Passing no attrs reads the stored definition.
         stored_filters = self._effective_filters_after_update({})
-        if (
-            not reactivating_static
-            and stored_filters is not None
-            and _criteria_key(candidate_filters) == _criteria_key(_coerce_stored_filter_values(stored_filters))
-        ):
+        if not reactivating_static and stored_filters is not None and _same_criteria(candidate_filters, stored_filters):
             return
 
         team = _team_from_serializer_context(self.context)
-        restricted = self._restricted_property_names(team) if team is not None else None
-        if team is None or restricted is None:
+        if team is None:
+            return
+        restricted = self._restricted_property_names(team)
+        if restricted is None:
             return
 
         own_keys = _unreadable_property_keys(candidate, restricted)
@@ -2334,12 +2349,8 @@ class CohortSerializer(SearchMatchTypeSerializerMixin, serializers.ModelSerializ
         user = getattr(self.context.get("request"), "user", None)
         if user is None or not user.is_authenticated:
             return None
-        restricted = split_restricted_property_names(
-            get_restricted_properties_with_group_type_index_for_team(user=cast(User, user), team_id=team.pk)
-        )
-        if not (restricted.event or restricted.person or any(restricted.group.values())):
-            return None
-        return restricted
+        restrictions = get_restricted_properties_with_group_type_index_for_team(user=cast(User, user), team_id=team.pk)
+        return split_restricted_property_names(restrictions) if restrictions else None
 
     def _parse_csv_upload(self, attrs: dict) -> ParsedCsvIds | None:
         # Runs in validate() so that every CSV rejection, the size and row limits included, happens before
@@ -2519,8 +2530,8 @@ class CohortSerializer(SearchMatchTypeSerializerMixin, serializers.ModelSerializ
         request = self.context["request"]
         previous_filters = cohort.filters
         existing_has_criteria = cohort_filters_have_values(cohort.filters)
-        filters_changed = "filters" in validated_data and _criteria_key(validated_data.get("filters")) != _criteria_key(
-            _coerce_stored_filter_values(cohort.filters)
+        filters_changed = "filters" in validated_data and not _same_criteria(
+            validated_data.get("filters"), cohort.filters
         )
 
         parsed_csv = validated_data.pop("_parsed_csv", None)
