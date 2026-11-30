@@ -114,7 +114,14 @@ from posthog.scopes.checks import scopes_not_covered
 from posthog.taxonomy.hidden_events import EVENTS_HIDDEN_IN_QUERY_BUILDERS, HIDDEN_EVENT_REASON
 from posthog.utils import format_query_params_absolute_url, safe_int, str_to_bool
 
+from products.access_control.backend.facade.api import (
+    get_restricted_properties_with_group_type_index_for_team,
+    property_key_overlaps_restriction,
+    split_restricted_property_names,
+)
+from products.access_control.backend.facade.contracts import RestrictedPropertyNames
 from products.access_control.backend.facade.user_access_control import UserAccessControl
+from products.actions.backend.facade.api import get_actions
 from products.cdp.backend.filters import build_behavioral_event_expr
 from products.cohorts.backend.cohort_enablement import (
     RealtimeLimitReached,
@@ -1299,6 +1306,79 @@ def _added_unsupported_hidden_event_reference(
     return HiddenEventRefusal(event=FLAG_EVALUATIONS_SOURCE_EVENT, reason=reason)
 
 
+def _unreadable_property_keys(properties: Iterable[Property], restricted: RestrictedPropertyNames) -> set[str]:
+    """Keys of the person, group, and event property filters in `properties` that a member with `restricted` cannot read."""
+    keys: set[str] = set()
+    for prop in properties:
+        if prop.type == "behavioral" and prop.event_filters:
+            keys |= _unreadable_property_keys(parse_property_group_data(prop.event_filters).flat, restricted)
+            continue
+        if prop.type == "person":
+            names = restricted.person
+        elif prop.type == "group":
+            names = restricted.group_property_names(prop.group_type_index)
+        elif prop.type == "event":
+            names = restricted.event
+        else:
+            continue
+        if isinstance(prop.key, str | int) and property_key_overlaps_restriction(str(prop.key), names):
+            keys.add(str(prop.key))
+    return keys
+
+
+def _uses_hogql(properties: Iterable[Property]) -> bool:
+    return any(prop.type == "hogql" or (prop.type == "behavioral" and _has_hogql_filter(prop)) for prop in properties)
+
+
+def _definition_label(kind: str, name: str | None, pk: int) -> str:
+    return f"{kind} '{name}' (ID {pk})" if name else f"{kind} with ID {pk}"
+
+
+def _action_criteria(properties: Iterable[Property], project_id: int) -> Iterator[tuple[str, list[Property]]]:
+    """The label and step criteria of each action that a behavioral criterion in `properties` matches."""
+    action_ids: set[int] = set()
+    for prop in properties:
+        if prop.type != "behavioral":
+            continue
+        for event_type, value in ((prop.event_type, prop.key), (prop.seq_event_type, prop.seq_event)):
+            if event_type == "actions" and (action_id := safe_int(value)) is not None:
+                action_ids.add(action_id)
+    if not action_ids:
+        return
+    for matched_action in get_actions(action_ids=action_ids, project_id=project_id):
+        step_properties: list[Property] = []
+        for step in matched_action.steps:
+            if step.properties:
+                step_properties.extend(parse_property_group_data(step.properties).flat)
+            # A step's URL condition reads the $current_url event property.
+            if step.url:
+                step_properties.append(Property(key="$current_url", type="event", value=step.url))
+        yield _definition_label("Action", matched_action.name, matched_action.id), step_properties
+
+
+def _referenced_criteria(properties: list[Property], team: Team) -> Iterator[tuple[str, list[Property]]]:
+    """The label and criteria of each action and dynamic cohort that `properties` uses, at any depth."""
+    yield from _action_criteria(properties, team.project_id)
+    included_ids = {
+        cohort_id for prop in properties if prop.type == "cohort" and (cohort_id := safe_int(prop.value)) is not None
+    }
+    if not included_ids:
+        return
+    # _validate_cohort_references has already refused a missing or deleted cohort.
+    for included in Cohort.objects.filter(team__project_id=team.project_id, deleted=False, pk__in=included_ids):
+        for dependency in [included, *get_all_cohort_dependencies(included, stop_traversal_at_static=True)]:
+            # A static cohort's members are a stored list. Its criteria never run again.
+            if dependency.is_static:
+                continue
+            dependency_properties = dependency.properties.flat
+            yield _definition_label("Cohort", dependency.name, dependency.pk), dependency_properties
+            yield from _action_criteria(dependency_properties, team.project_id)
+
+
+def _restricted_property_error(detail: str) -> ValidationError:
+    return ValidationError(detail=detail, code="restricted_property")
+
+
 def _team_from_serializer_context(context: dict[str, Any]) -> Optional[Team]:
     """The team, from whichever context shape the caller provided.
 
@@ -2161,6 +2241,7 @@ class CohortSerializer(SearchMatchTypeSerializerMixin, serializers.ModelSerializ
         if parsed_csv is not None:
             attrs["_parsed_csv"] = parsed_csv
         self._validate_cohort_references(attrs)
+        self._validate_readable_properties(attrs)
         self._validate_warehouse_access(attrs)
         self._validate_no_new_hidden_event_criteria(attrs)
 
@@ -2173,6 +2254,80 @@ class CohortSerializer(SearchMatchTypeSerializerMixin, serializers.ModelSerializ
                 self._validate_feature_flag_constraints(effective_filters, cohort_will_be_static=False)
 
         return attrs
+
+    def _validate_readable_properties(self, attrs: dict) -> None:
+        """Refuse criteria that filter on a person, group, or event property the member cannot read.
+
+        A member who can't read a property could otherwise list the persons whose hidden value matches.
+        The check covers the actions the criteria match, the dynamic cohorts they include at any depth, and
+        the actions those cohorts match. A member can still save criteria that already use such a property
+        when the save leaves them unchanged, so a rename keeps working, and can remove every such property.
+        Any other change to those criteria is refused. A SQL expression filter can read any property, so a
+        member with any restriction can't add one.
+        """
+        instance = cast(Optional[Cohort], self.instance)
+        # A delete that sends new criteria still writes them, and a later restore calculates them.
+        reactivating_static = self._reactivates_static_cohort(attrs)
+        if not (reactivating_static or "filters" in attrs or "groups" in attrs):
+            return
+        # Static criteria run once, when the cohort is created. The editor resends them on every save.
+        if instance is not None and self._cohort_will_be_static():
+            return
+
+        candidate_filters = self._effective_filters_after_update(attrs)
+        candidate = _flat_properties(candidate_filters)
+        if not candidate:
+            return
+        # Passing no attrs reads the stored definition.
+        stored_filters = self._effective_filters_after_update({})
+        if (
+            not reactivating_static
+            and stored_filters is not None
+            and _criteria_key(candidate_filters) == _criteria_key(_coerce_stored_filter_values(stored_filters))
+        ):
+            return
+
+        team = _team_from_serializer_context(self.context)
+        user = getattr(self.context.get("request"), "user", None)
+        if team is None or user is None or not user.is_authenticated:
+            return
+        restricted = split_restricted_property_names(
+            get_restricted_properties_with_group_type_index_for_team(user=cast(User, user), team_id=team.pk)
+        )
+        if not (restricted.event or restricted.person or any(restricted.group.values())):
+            return
+
+        own_keys = _unreadable_property_keys(candidate, restricted)
+        if own_keys:
+            keys = ", ".join(sorted(own_keys))
+            if _unreadable_property_keys(_flat_properties(stored_filters), restricted):
+                raise _restricted_property_error(
+                    f"This cohort's criteria use properties you don't have access to ({keys}). "
+                    "Ask someone with access to change its criteria."
+                )
+            raise _restricted_property_error(
+                f"You don't have access to these properties, so cohort criteria can't use them: {keys}. "
+                "Remove them, or ask someone with access to add them."
+            )
+        if _uses_hogql(candidate):
+            raise _restricted_property_error(
+                "Some properties are hidden from you, so cohort criteria can't use SQL expression filters. "
+                "Remove the SQL expression, or ask someone with access to add it."
+            )
+
+        for label, properties in _referenced_criteria(candidate, team):
+            referenced_keys = _unreadable_property_keys(properties, restricted)
+            if not referenced_keys and not _uses_hogql(properties):
+                continue
+            what = (
+                f"properties you don't have access to ({', '.join(sorted(referenced_keys))})"
+                if referenced_keys
+                else "a SQL expression filter, which can read properties you don't have access to"
+            )
+            raise _restricted_property_error(
+                f"{label} uses {what}, so this cohort can't use it. "
+                "Remove that criterion, or ask someone with access to add it."
+            )
 
     def _parse_csv_upload(self, attrs: dict) -> ParsedCsvIds | None:
         # Runs in validate() so that every CSV rejection, the size and row limits included, happens before
