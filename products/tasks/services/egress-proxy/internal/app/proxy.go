@@ -99,6 +99,7 @@ func (p *Proxy) Reload() error {
 	}
 	cache, err := registry.NewCache(registry.CacheConfig{
 		Lookup: client.Lookup, MaxEntries: p.config.CacheEntries, MaxConcurrentLookups: p.config.CacheLookups,
+		RefreshBeforeExpiry: 2 * time.Duration(p.config.LookupTimeoutSeconds) * time.Second,
 	})
 	if err != nil {
 		return err
@@ -117,7 +118,7 @@ func (p *Proxy) Reload() error {
 	}}
 	if p.config.GitRead != nil {
 		state.git, state.gitTransports, err = newGitRead(*p.config.GitRead, p.config.RegistryRegion,
-			time.Duration(p.config.LookupTimeoutSeconds)*time.Second, p.config.requestTimeout(), expirations)
+			time.Duration(p.config.LookupTimeoutSeconds)*time.Second, expirations, p.authorize)
 		if err != nil {
 			state.close()
 			return err
@@ -177,9 +178,26 @@ func auditRequestID() string {
 	return hex.EncodeToString(id[:])
 }
 
+func (p *Proxy) authorize(r *http.Request) (identity.Authorization, error) {
+	state := p.state.Load()
+	if !certificateActive(state.tls.Certificates[0].Leaf) {
+		return identity.Authorization{}, identity.ErrUnavailable
+	}
+	authorization, err := state.verifier.Authorize(currentPeer(r, state.tls.ClientCAs))
+	if expiry := state.tls.Certificates[0].Leaf.NotAfter; expiry.Before(authorization.ExpiresAt) {
+		authorization.ExpiresAt = expiry
+	}
+	return authorization, err
+}
+
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
-	r, cancel := boundedRequest(w, r, p.config.requestTimeout())
+	gitRoute := p.config.GitRead != nil && strings.HasPrefix(r.URL.Path, "/v1/git/")
+	budget := p.config.requestTimeout()
+	if gitRoute {
+		budget = p.config.GitRead.requestTimeout()
+	}
+	r, cancel := boundedRequest(w, r, budget)
 	defer cancel()
 	ctx := r.Context()
 	relayKey := ""
@@ -225,14 +243,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.metrics.Request(event.Outcome, time.Since(started))
 	}()
 	state := p.state.Load()
-	gitRoute := state.git != nil && strings.HasPrefix(r.URL.Path, "/v1/git/")
 	if gitRoute && len(r.Header.Values("Authorization")) == 1 {
 		if username, capability, ok := r.BasicAuth(); ok && username == "egress" && capability != "" && len(capability) <= 8192 {
 			r = r.Clone(r.Context())
 			r.Header.Set("Authorization", "Bearer "+capability)
 		}
 	}
-	registration, err := state.verifier.Authorize(currentPeer(r, state.tls.ClientCAs))
+	registration, err := p.authorize(r)
 	if errors.Is(err, identity.ErrUnavailable) || !certificateActive(state.tls.Certificates[0].Leaf) {
 		event.Outcome, event.Status = "unavailable", http.StatusServiceUnavailable
 	} else if err == nil {
