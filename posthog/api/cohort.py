@@ -1131,18 +1131,26 @@ def _flat_properties(filters: object) -> list[Property]:
     return parse_property_group_data(filters["properties"]).flat
 
 
-def _behavioral_event_references(properties: Iterable[Property]) -> Iterator[tuple[Any, Any, Property]]:
-    """The event type and the event or action that each behavioral criterion in `properties` names, sequence steps included."""
+@frozen
+class _BehavioralEventReference:
+    """An event or action that a behavioral criterion names, in its main step or its sequence step."""
+
+    event_type: str | None
+    event: Any
+    criterion: Property
+
+
+def _behavioral_event_references(properties: Iterable[Property]) -> Iterator[_BehavioralEventReference]:
     for prop in properties:
         if prop.type == "behavioral":
-            yield prop.event_type, prop.key, prop
-            yield prop.seq_event_type, prop.seq_event, prop
+            yield _BehavioralEventReference(event_type=prop.event_type, event=prop.key, criterion=prop)
+            yield _BehavioralEventReference(event_type=prop.seq_event_type, event=prop.seq_event, criterion=prop)
 
 
 def _hidden_event_references(properties: Iterable[Property]) -> Iterator[tuple[str, Property]]:
-    for event_type, event, prop in _behavioral_event_references(properties):
-        if event_type == "events" and event in EVENTS_HIDDEN_IN_QUERY_BUILDERS:
-            yield str(event), prop
+    for reference in _behavioral_event_references(properties):
+        if reference.event_type == "events" and reference.event in EVENTS_HIDDEN_IN_QUERY_BUILDERS:
+            yield str(reference.event), reference.criterion
 
 
 # products/cohorts/frontend/criteria/flagCallCriterionProblem.ts copies the type, window and filter rules for the
@@ -1410,8 +1418,8 @@ def _referenced_criteria(properties: list[Property], team: Team) -> Iterator[tup
             yield _definition_label("Cohort", included.name, included.pk), cohort_properties
         action_ids = {
             action_id
-            for event_type, value, _ in _behavioral_event_references(current)
-            if event_type == "actions" and (action_id := safe_int(value)) is not None
+            for reference in _behavioral_event_references(current)
+            if reference.event_type == "actions" and (action_id := safe_int(reference.event)) is not None
         } - checked_actions
         checked_actions |= action_ids
         if action_ids:
@@ -1423,6 +1431,28 @@ def _referenced_criteria(properties: list[Property], team: Team) -> Iterator[tup
 
 def _restricted_property_error(detail: str) -> ValidationError:
     return ValidationError(detail=detail, code="restricted_property")
+
+
+def _reject_unreadable_own_criteria(
+    candidate: list[Property], stored: list[Property], restricted: RestrictedPropertyNames
+) -> None:
+    own_keys = _unreadable_property_keys(candidate, restricted)
+    if own_keys:
+        keys = ", ".join(sorted(own_keys))
+        if _unreadable_property_keys(stored, restricted):
+            raise _restricted_property_error(
+                f"This cohort's criteria use properties you don't have access to ({keys}). "
+                "Ask someone with access to change its criteria."
+            )
+        raise _restricted_property_error(
+            f"You don't have access to these properties, so cohort criteria can't use them: {keys}. "
+            "Remove them, or ask someone with access to add them."
+        )
+    if _uses_unchecked_filter(candidate):
+        raise _restricted_property_error(
+            "Some properties are hidden from you, so cohort criteria can't use SQL expression filters or other "
+            "filters that can read any property. Remove that filter, or ask someone with access to add it."
+        )
 
 
 def _reject_unreadable_referenced_criteria(
@@ -2324,8 +2354,8 @@ class CohortSerializer(SearchMatchTypeSerializerMixin, serializers.ModelSerializ
         The check covers the dynamic cohorts and actions the criteria reach, at any depth. A member can
         still save criteria that already use such a property when the save leaves them unchanged, so a
         rename keeps working, and can remove every such property. Any other change to those criteria is
-        refused. A SQL expression filter can read any property, so a
-        member with any restriction can't add one.
+        refused. A SQL expression filter can read any property, so a member with any restriction can't
+        add one.
         """
         instance = cast(Optional[Cohort], self.instance)
         # A delete that sends new criteria still writes them. A later restore calculates them.
@@ -2352,24 +2382,7 @@ class CohortSerializer(SearchMatchTypeSerializerMixin, serializers.ModelSerializ
         if restricted is None:
             return
 
-        own_keys = _unreadable_property_keys(candidate, restricted)
-        if own_keys:
-            keys = ", ".join(sorted(own_keys))
-            if _unreadable_property_keys(_flat_properties(stored_filters), restricted):
-                raise _restricted_property_error(
-                    f"This cohort's criteria use properties you don't have access to ({keys}). "
-                    "Ask someone with access to change its criteria."
-                )
-            raise _restricted_property_error(
-                f"You don't have access to these properties, so cohort criteria can't use them: {keys}. "
-                "Remove them, or ask someone with access to add them."
-            )
-        if _uses_unchecked_filter(candidate):
-            raise _restricted_property_error(
-                "Some properties are hidden from you, so cohort criteria can't use SQL expression filters or other "
-                "filters that can read any property. Remove that filter, or ask someone with access to add it."
-            )
-
+        _reject_unreadable_own_criteria(candidate, _flat_properties(stored_filters), restricted)
         for label, properties in _referenced_criteria(candidate, team):
             _reject_unreadable_referenced_criteria(label, properties, restricted)
 
