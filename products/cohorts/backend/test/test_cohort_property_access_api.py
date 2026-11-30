@@ -34,6 +34,17 @@ def _filters(*criteria: dict) -> dict:
     return {"properties": {"type": "AND", "values": [{"type": "AND", "values": list(criteria)}]}}
 
 
+def _on_action(action_id: int) -> dict:
+    return {
+        "key": action_id,
+        "type": "behavioral",
+        "value": "performed_event",
+        "event_type": "actions",
+        "time_value": 30,
+        "time_interval": "day",
+    }
+
+
 def _includes(cohort: Cohort) -> dict:
     return {"key": "id", "type": "cohort", "value": cohort.pk}
 
@@ -248,14 +259,7 @@ class TestCohortPropertyAccessControl(APIBaseTest):
         self._restrict("salary", PropertyDefinition.Type.PERSON)
         self._restrict("$current_url", PropertyDefinition.Type.EVENT)
         action = create_action(team_id=self.team.pk, name="earner visits", steps_json=[step])
-        on_action = {
-            "key": action.id,
-            "type": "behavioral",
-            "value": "performed_event",
-            "event_type": "actions",
-            "time_value": 30,
-            "time_interval": "day",
-        }
+        on_action = _on_action(action.id)
         criterion = on_action
         if nested:
             criterion = _includes(Cohort.objects.create(team=self.team, name="visitors", filters=_filters(on_action)))
@@ -272,14 +276,7 @@ class TestCohortPropertyAccessControl(APIBaseTest):
             name="earner visits",
             steps_json=[{"event": "$pageview", "properties": [_includes(earners)]}],
         )
-        on_action = {
-            "key": action.id,
-            "type": "behavioral",
-            "value": "performed_event",
-            "event_type": "actions",
-            "time_value": 30,
-            "time_interval": "day",
-        }
+        on_action = _on_action(action.id)
 
         response = self._create(_filters(on_action))
 

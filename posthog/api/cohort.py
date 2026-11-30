@@ -125,7 +125,7 @@ from products.access_control.backend.facade.contracts import RestrictedPropertyN
 from products.access_control.backend.facade.user_access_control import UserAccessControl
 from products.actions.backend.facade.api import get_actions
 from products.actions.backend.facade.contracts import Action as ActionContract
-from products.cdp.backend.filters import build_behavioral_event_expr
+from products.cdp.backend.filters import COHORT_FILTER_TYPES, build_behavioral_event_expr
 from products.cohorts.backend.cohort_enablement import (
     RealtimeLimitReached,
     RealtimeTurnOnRefused,
@@ -1314,10 +1314,9 @@ def _added_unsupported_hidden_event_reference(
     return HiddenEventRefusal(event=FLAG_EVALUATIONS_SOURCE_EVENT, reason=reason)
 
 
-_COHORT_REFERENCE_TYPES = frozenset({"cohort", "precalculated-cohort", "static-cohort", "dynamic-cohort"})
 # Filter types whose reads the check can map to property names, or that read no restrictable property.
 _CHECKED_FILTER_TYPES = frozenset({"person", "group", "event", "element", "behavioral", "person_metadata"}) | (
-    _COHORT_REFERENCE_TYPES
+    COHORT_FILTER_TYPES
 )
 
 
@@ -1390,7 +1389,7 @@ def _referenced_criteria(properties: list[Property], team: Team) -> Iterator[tup
         cohort_ids = {
             cohort_id
             for prop in current
-            if prop.type in _COHORT_REFERENCE_TYPES and (cohort_id := safe_int(prop.value)) is not None
+            if prop.type in COHORT_FILTER_TYPES and (cohort_id := safe_int(prop.value)) is not None
         } - checked_cohorts
         checked_cohorts |= cohort_ids
         # A delete request can carry criteria that include a deleted cohort, so deleted cohorts are checked too.
