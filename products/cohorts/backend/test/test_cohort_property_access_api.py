@@ -105,6 +105,22 @@ class TestCohortPropertyAccessControl(APIBaseTest):
                 400,
             ),
             (
+                "dotted_event_property_in_native_json_spelling",
+                ("profile.tax_id", PropertyDefinition.Type.EVENT),
+                _behavioral([{"key": "profile%2Etax_id", "type": "event", "value": "x", "operator": "icontains"}]),
+                {},
+                400,
+            ),
+            (
+                "unparseable_properties_text",
+                ("salary", PropertyDefinition.Type.PERSON),
+                _behavioral(
+                    [{"key": "$unparseable_properties", "type": "event", "value": "salary", "operator": "icontains"}]
+                ),
+                {},
+                400,
+            ),
+            (
                 "hogql_event_filter",
                 ("salary", PropertyDefinition.Type.PERSON),
                 _behavioral([{"key": "person.properties.salary > 100000", "type": "hogql"}]),
@@ -219,6 +235,12 @@ class TestCohortPropertyAccessControl(APIBaseTest):
                 False,
             ),
             ("url", {"event": "$pageview", "url": "/billing"}, "$current_url", False),
+            (
+                "session_property",
+                {"event": "$pageview", "properties": [{"key": "$entry_current_url", "type": "session", "value": "x"}]},
+                "SQL expression",
+                False,
+            ),
             ("person_property_in_included_cohort", {"event": "$pageview", "properties": [SALARY]}, "salary", True),
         ]
     )
@@ -284,3 +306,32 @@ class TestCohortPropertyAccessControl(APIBaseTest):
         )
 
         self._assert_refused(response, "salary")
+
+    def test_include_a_cohort_with_a_legacy_precalculated_cohort_reference(self):
+        self._restrict("salary", PropertyDefinition.Type.PERSON)
+        earners = Cohort.objects.create(team=self.team, name="earners", filters=_filters(SALARY))
+        legacy = Cohort.objects.create(
+            team=self.team,
+            name="legacy",
+            groups=[{"properties": [{"key": "id", "type": "precalculated-cohort", "value": earners.pk}]}],
+        )
+
+        response = self._create(_filters(_includes(legacy)))
+
+        self._assert_refused(response, "'earners'", "salary")
+
+    def test_rename_resending_flat_criteria_in_editor_groups(self):
+        self._restrict("salary", PropertyDefinition.Type.PERSON)
+        cohort = Cohort.objects.create(
+            team=self.team, name="earners", filters={"properties": {"type": "AND", "values": [SALARY, PLAN]}}
+        )
+        editor_filters = {
+            "properties": {
+                "type": "AND",
+                "values": [{"type": "AND", "values": [SALARY]}, {"type": "AND", "values": [PLAN]}],
+            }
+        }
+
+        response = self._patch(cohort, {"name": "renamed", "filters": editor_filters})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.json())

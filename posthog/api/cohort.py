@@ -57,6 +57,7 @@ from posthog.api.services.flags_service import (
 )
 from posthog.api.shared import SearchMatchTypeSerializerMixin, SerializedPersonActorSerializer, UserBasicSerializer
 from posthog.api.utils import action, paging_params, parse_actor_property_filters
+from posthog.clickhouse.events_json import UNPARSEABLE_PROPERTIES_KEY
 from posthog.clickhouse.query_tagging import Feature, tag_queries
 from posthog.dataclasses import frozen
 from posthog.event_usage import report_user_action
@@ -571,13 +572,8 @@ def _canonical_criteria(node: Any) -> Any:
         if key not in _COMPUTED_FILTER_KEYS and not (key == "negation" and value is False)
     }
     values = canonical.get("values")
-    if (
-        canonical.get("type") in ("AND", "OR")
-        and isinstance(values, list)
-        and len(values) == 1
-        and isinstance(values[0], dict)
-        and values[0].get("type") in ("AND", "OR")
-    ):
+    # A group with one child matches what the child matches, whatever the group's operator.
+    if canonical.get("type") in ("AND", "OR") and isinstance(values, list) and len(values) == 1:
         return values[0]
     return canonical
 
@@ -1318,6 +1314,13 @@ def _added_unsupported_hidden_event_reference(
     return HiddenEventRefusal(event=FLAG_EVALUATIONS_SOURCE_EVENT, reason=reason)
 
 
+_COHORT_REFERENCE_TYPES = frozenset({"cohort", "precalculated-cohort", "static-cohort", "dynamic-cohort"})
+# Filter types whose reads the check can map to property names, or that read no restrictable property.
+_CHECKED_FILTER_TYPES = frozenset({"person", "group", "event", "element", "behavioral", "person_metadata"}) | (
+    _COHORT_REFERENCE_TYPES
+)
+
+
 def _unreadable_property_keys(properties: Iterable[Property], restricted: RestrictedPropertyNames) -> set[str]:
     """Keys of the person, group, and event property filters in `properties` that a member with `restricted` cannot read."""
     keys: set[str] = set()
@@ -1334,15 +1337,29 @@ def _unreadable_property_keys(properties: Iterable[Property], restricted: Restri
             names = restricted.event | {
                 f"{container}.{name}" for container in PERSON_PROPERTY_CONTAINERS for name in restricted.person
             }
+            # Native event JSON stores the raw text of properties it could not parse under this key.
+            if restricted.event or restricted.person:
+                names |= {UNPARSEABLE_PROPERTIES_KEY}
         else:
             continue
-        if isinstance(prop.key, str | int) and property_key_overlaps_restriction(str(prop.key), names):
+        # Native event JSON spells a dot inside a key as %2E, so both spellings read the same value.
+        key = re.sub("%2e", ".", str(prop.key), flags=re.IGNORECASE)
+        if property_key_overlaps_restriction(key, names):
             keys.add(str(prop.key))
     return keys
 
 
-def _uses_hogql(properties: Iterable[Property]) -> bool:
-    return any(prop.type == "hogql" or (prop.type == "behavioral" and _has_hogql_filter(prop)) for prop in properties)
+def _uses_unchecked_filter(properties: Iterable[Property]) -> bool:
+    """Whether `properties` hold a filter that can read any property, such as a SQL expression."""
+    return any(
+        prop.type not in _CHECKED_FILTER_TYPES
+        or (
+            prop.type == "behavioral"
+            and bool(prop.event_filters)
+            and _uses_unchecked_filter(parse_property_group_data(prop.event_filters).flat)
+        )
+        for prop in properties
+    )
 
 
 def _definition_label(kind: str, name: str | None, pk: int) -> str:
@@ -1371,7 +1388,9 @@ def _referenced_criteria(properties: list[Property], team: Team) -> Iterator[tup
     while pending:
         current, pending = pending, []
         cohort_ids = {
-            cohort_id for prop in current if prop.type == "cohort" and (cohort_id := safe_int(prop.value)) is not None
+            cohort_id
+            for prop in current
+            if prop.type in _COHORT_REFERENCE_TYPES and (cohort_id := safe_int(prop.value)) is not None
         } - checked_cohorts
         checked_cohorts |= cohort_ids
         # A delete request can carry criteria that include a deleted cohort, so deleted cohorts are checked too.
@@ -1403,12 +1422,12 @@ def _reject_unreadable_referenced_criteria(
     label: str, properties: list[Property], restricted: RestrictedPropertyNames
 ) -> None:
     keys = _unreadable_property_keys(properties, restricted)
-    if not keys and not _uses_hogql(properties):
+    if not keys and not _uses_unchecked_filter(properties):
         return
     what = (
         f"properties you don't have access to ({', '.join(sorted(keys))})"
         if keys
-        else "a SQL expression filter, which can read properties you don't have access to"
+        else "a filter that can read any property, such as a SQL expression"
     )
     raise _restricted_property_error(
         f"{label} uses {what}, so this cohort can't use it. Remove that criterion, or ask someone with access to add it."
@@ -2338,10 +2357,10 @@ class CohortSerializer(SearchMatchTypeSerializerMixin, serializers.ModelSerializ
                 f"You don't have access to these properties, so cohort criteria can't use them: {keys}. "
                 "Remove them, or ask someone with access to add them."
             )
-        if _uses_hogql(candidate):
+        if _uses_unchecked_filter(candidate):
             raise _restricted_property_error(
-                "Some properties are hidden from you, so cohort criteria can't use SQL expression filters. "
-                "Remove the SQL expression, or ask someone with access to add it."
+                "Some properties are hidden from you, so cohort criteria can't use SQL expression filters or other "
+                "filters that can read any property. Remove that filter, or ask someone with access to add it."
             )
 
         for label, properties in _referenced_criteria(candidate, team):
