@@ -132,6 +132,32 @@ class TestCohortPropertyAccessControl(APIBaseTest):
                 400,
             ),
             (
+                "empty_person_property_key",
+                ("salary", PropertyDefinition.Type.PERSON),
+                {"key": "", "type": "person", "value": "100000", "operator": "icontains"},
+                {},
+                400,
+            ),
+            (
+                "virtual_person_property",
+                ("$initial_referring_domain", PropertyDefinition.Type.PERSON),
+                {
+                    "key": "$virt_initial_referring_domain_type",
+                    "type": "person",
+                    "value": "$direct",
+                    "operator": "exact",
+                },
+                {},
+                400,
+            ),
+            (
+                "literal_percent_encoded_person_property",
+                ("salary%2Eusd", PropertyDefinition.Type.PERSON),
+                {"key": "salary%2Eusd", "type": "person", "value": "100000", "operator": "exact"},
+                {},
+                400,
+            ),
+            (
                 "hogql_event_filter",
                 ("salary", PropertyDefinition.Type.PERSON),
                 _behavioral([{"key": "person.properties.salary > 100000", "type": "hogql"}]),

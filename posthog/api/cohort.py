@@ -1341,17 +1341,25 @@ def _unreadable_property_keys(properties: Iterable[Property], restricted: Restri
                 names |= {UNPARSEABLE_PROPERTIES_KEY}
         else:
             continue
+        key = str(prop.key)
         # Native event JSON spells a dot inside a key as %2E, so both spellings read the same value.
-        key = re.sub("%2e", ".", str(prop.key), flags=re.IGNORECASE)
-        if property_key_overlaps_restriction(key, names):
-            keys.add(str(prop.key))
+        decoded = re.sub("%2e", ".", key, flags=re.IGNORECASE)
+        if property_key_overlaps_restriction(key, names) or property_key_overlaps_restriction(decoded, names):
+            keys.add(key)
     return keys
+
+
+def _reads_unnamed_properties(prop: Property) -> bool:
+    # An empty key reads the whole properties object. A $virt_ key compiles to reads of other properties.
+    key = str(prop.key)
+    return prop.type in ("person", "group", "event") and (key == "" or key.startswith("$virt_"))
 
 
 def _uses_unchecked_filter(properties: Iterable[Property]) -> bool:
     """Whether `properties` hold a filter that can read any property, such as a SQL expression."""
     return any(
         prop.type not in _CHECKED_FILTER_TYPES
+        or _reads_unnamed_properties(prop)
         or (
             prop.type == "behavioral"
             and bool(prop.event_filters)
