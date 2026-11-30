@@ -1379,6 +1379,22 @@ def _restricted_property_error(detail: str) -> ValidationError:
     return ValidationError(detail=detail, code="restricted_property")
 
 
+def _reject_unreadable_referenced_criteria(
+    label: str, properties: list[Property], restricted: RestrictedPropertyNames
+) -> None:
+    keys = _unreadable_property_keys(properties, restricted)
+    if not keys and not _uses_hogql(properties):
+        return
+    what = (
+        f"properties you don't have access to ({', '.join(sorted(keys))})"
+        if keys
+        else "a SQL expression filter, which can read properties you don't have access to"
+    )
+    raise _restricted_property_error(
+        f"{label} uses {what}, so this cohort can't use it. Remove that criterion, or ask someone with access to add it."
+    )
+
+
 def _team_from_serializer_context(context: dict[str, Any]) -> Optional[Team]:
     """The team, from whichever context shape the caller provided.
 
@@ -2288,13 +2304,8 @@ class CohortSerializer(SearchMatchTypeSerializerMixin, serializers.ModelSerializ
             return
 
         team = _team_from_serializer_context(self.context)
-        user = getattr(self.context.get("request"), "user", None)
-        if team is None or user is None or not user.is_authenticated:
-            return
-        restricted = split_restricted_property_names(
-            get_restricted_properties_with_group_type_index_for_team(user=cast(User, user), team_id=team.pk)
-        )
-        if not (restricted.event or restricted.person or any(restricted.group.values())):
+        restricted = self._restricted_property_names(team) if team is not None else None
+        if team is None or restricted is None:
             return
 
         own_keys = _unreadable_property_keys(candidate, restricted)
@@ -2316,18 +2327,19 @@ class CohortSerializer(SearchMatchTypeSerializerMixin, serializers.ModelSerializ
             )
 
         for label, properties in _referenced_criteria(candidate, team):
-            referenced_keys = _unreadable_property_keys(properties, restricted)
-            if not referenced_keys and not _uses_hogql(properties):
-                continue
-            what = (
-                f"properties you don't have access to ({', '.join(sorted(referenced_keys))})"
-                if referenced_keys
-                else "a SQL expression filter, which can read properties you don't have access to"
-            )
-            raise _restricted_property_error(
-                f"{label} uses {what}, so this cohort can't use it. "
-                "Remove that criterion, or ask someone with access to add it."
-            )
+            _reject_unreadable_referenced_criteria(label, properties, restricted)
+
+    def _restricted_property_names(self, team: Team) -> RestrictedPropertyNames | None:
+        """The property names the requesting member cannot read, or None when nothing is hidden from them."""
+        user = getattr(self.context.get("request"), "user", None)
+        if user is None or not user.is_authenticated:
+            return None
+        restricted = split_restricted_property_names(
+            get_restricted_properties_with_group_type_index_for_team(user=cast(User, user), team_id=team.pk)
+        )
+        if not (restricted.event or restricted.person or any(restricted.group.values())):
+            return None
+        return restricted
 
     def _parse_csv_upload(self, attrs: dict) -> ParsedCsvIds | None:
         # Runs in validate() so that every CSV rejection, the size and row limits included, happens before
