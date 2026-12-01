@@ -158,6 +158,13 @@ class TestCohortPropertyAccessControl(APIBaseTest):
                 400,
             ),
             (
+                "group_property_set_by_an_event",
+                ("industry", PropertyDefinition.Type.GROUP, 0),
+                _behavioral([{"key": "$group_set.industry", "type": "event", "value": "retail", "operator": "exact"}]),
+                {},
+                400,
+            ),
+            (
                 "hogql_event_filter",
                 ("salary", PropertyDefinition.Type.PERSON),
                 _behavioral([{"key": "person.properties.salary > 100000", "type": "hogql"}]),

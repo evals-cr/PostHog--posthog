@@ -1344,6 +1344,9 @@ def _unreadable_property_keys(properties: Iterable[Property], restricted: Restri
             names = restricted.event | {
                 f"{container}.{name}" for container in PERSON_PROPERTY_CONTAINERS for name in restricted.person
             }
+            # A $groupidentify event's $group_set holds group properties. The key does not name the group type,
+            # so a restriction on any group type counts.
+            names |= {f"$group_set.{name}" for name in restricted.group_property_names(None)}
             # Native event JSON stores the raw text of properties it could not parse under this key.
             if restricted.event or restricted.person:
                 names |= {UNPARSEABLE_PROPERTIES_KEY}
