@@ -35,6 +35,7 @@ import { urls } from 'scenes/urls'
 
 import { SIDE_PANEL_CONTEXT_KEY, SidePanelSceneContext } from '~/layout/navigation-3000/sidepanel/types'
 import { NodeKind, type RecordingsQuery } from '~/queries/schema/schema-general'
+import type { Experiment } from '~/types'
 
 import type { ExperimentBasicApi } from 'products/experiments/frontend/generated/api.schemas'
 
@@ -76,7 +77,9 @@ import {
 import { draftChanges, scannerModelChoice } from './draftChanges'
 import { clampDurationFilter, durationFilterError } from './durationBounds'
 import {
+    ExperimentPrefillMode,
     ExperimentScannerContext,
+    buildExperimentScope,
     buildExperimentTargeting,
     experimentScannerConfig,
     experimentScannerName,
@@ -204,6 +207,74 @@ function defaultConfigForType(scannerType: ScannerType): ScannerConfig {
 /** Until experiment scanners ship, the experiment entry points keep creating legacy targeting. */
 function experimentScannersEnabled(): boolean {
     return !!featureFlagLogic.values.featureFlags[FEATURE_FLAGS.VISION_EXPERIMENT_SCANNER]
+}
+
+function scannerScopeEnabled(): boolean {
+    return !!featureFlagLogic.values.featureFlags[FEATURE_FLAGS.VISION_SCANNER_SCOPE]
+}
+
+/** Scope wins when both flags are on: the experiment type is retired under it, so naming that type would build a payload the API refuses. */
+function experimentPrefillMode(): ExperimentPrefillMode {
+    if (scannerScopeEnabled()) {
+        return 'scope'
+    }
+    return experimentScannersEnabled() ? 'experimentType' : 'legacyTargeting'
+}
+
+/** Under the scope flag both older stores are refused on write, so a drafted experiment has to carry a scope instead. */
+function draftedExperimentStore(
+    mode: ExperimentPrefillMode,
+    draftedExperiment: ScannerExperimentScope | null,
+    context: ExperimentScannerContext | null
+): Partial<ScannerFormValues> {
+    const experimentId = draftedExperiment?.experimentId ?? (context ? (context.experiment.id as number) : null)
+    if (mode === 'scope') {
+        const variants = draftedExperiment?.variants ?? (context?.variantKey ? [context.variantKey] : null)
+        return {
+            experiment_targeting: null,
+            // The experiment is not loaded yet, so the full variant set is unknown; the save fills
+            // it in from the context the editor has by then.
+            scope: experimentId
+                ? { kind: 'experiment' as const, experiment_id: experimentId, ...(variants ? { variants } : {}) }
+                : null,
+        }
+    }
+    if (mode === 'experimentType') {
+        return { experiment_targeting: null }
+    }
+    return {
+        experiment_targeting: draftedExperiment
+            ? { experiment_id: draftedExperiment.experimentId, variant: draftedExperiment.variants?.[0] ?? null }
+            : context
+              ? buildExperimentTargeting(context)
+              : null,
+    }
+}
+
+/**
+ * The field binds its inputs to a partial scope; this fills in the keys only the save can know.
+ *
+ * Without the flag the scope is dropped, because the backend refuses one and the save would fail.
+ */
+function withExperimentScope(scanner: ScannerFormValues, experiment: Experiment | null): ScannerFormValues {
+    const draft = scanner.scope
+    if (!draft || draft.kind !== 'experiment') {
+        return scanner
+    }
+    if (!scannerScopeEnabled()) {
+        const { scope: _scope, ...rest } = scanner
+        return rest as ScannerFormValues
+    }
+    const scope = buildExperimentScope(
+        {
+            experimentId: draft.experiment_id ?? null,
+            variants: draft.variants ?? null,
+            balance: draft.balance,
+            startOnLaunch: draft.start_on_launch,
+        },
+        experiment
+    )
+    return scope ? { ...scanner, scope } : scanner
 }
 
 function draftExperimentScope(goalDraft: DraftScannerResponseApi): ScannerExperimentScope | null {
@@ -898,6 +969,9 @@ export interface replayScannerLogicActions {
     setScannerManualErrors: (errors: Record<string, any>) => {
         errors: Record<string, any>
     }
+    setScannerScopeExperiment: (experimentId: number | null) => {
+        experimentId: number | null
+    }
     setScannerType: (scannerType: ScannerType) => {
         scannerType: ScannerTypeEnumApi
     }
@@ -1077,6 +1151,7 @@ export const replayScannerLogic = kea<replayScannerLogicType>([
         linkExperimentContext: (context: ExperimentScannerContext) => ({ context }),
         setExperimentVariant: (variantKey: string | null) => ({ variantKey }),
         setScannerExperiment: (experimentId: number | null) => ({ experimentId }),
+        setScannerScopeExperiment: (experimentId: number | null) => ({ experimentId }),
         detachExperimentContext: true,
         // Pass the experiment the wizard was entered from to restore that link with the context.
         rebuildExperimentContext: (linkedExperimentId: number | null = null) => ({ linkedExperimentId }),
@@ -1241,7 +1316,8 @@ export const replayScannerLogic = kea<replayScannerLogicType>([
                     name:
                         rest.name?.trim() || defaultScannerName(teamLogic.values.currentTeam?.name, rest.scanner_type),
                 }
-                const body = apiScanner.query == null ? omitQuery(apiScanner) : apiScanner
+                const scoped = withExperimentScope(apiScanner, values.experimentContext?.experiment ?? null)
+                const body = scoped.query == null ? omitQuery(scoped) : scoped
                 try {
                     if (props.id === 'new') {
                         // Telemetry only, and only on create: the API reports it and drops it, so a
@@ -2228,7 +2304,7 @@ export const replayScannerLogic = kea<replayScannerLogicType>([
                             const prefilled = prefillScannerForExperiment(
                                 experimentBase,
                                 context,
-                                experimentScannersEnabled()
+                                experimentPrefillMode()
                             )
                             // Set the context only after the prefill is built, so a throw inside it
                             // doesn't leave a dangling context that the next startFromScratch re-applies.
@@ -2401,6 +2477,19 @@ export const replayScannerLogic = kea<replayScannerLogicType>([
                 actions.setScannerValue('experiment_targeting', buildExperimentTargeting(context))
             },
 
+            setScannerScopeExperiment: ({ experimentId }) => {
+                if (values.experimentContext && values.experimentContext.experiment.id !== experimentId) {
+                    actions.setExperimentContext(null)
+                }
+                if (experimentId === null) {
+                    actions.setScannerValue('scope', null)
+                    return
+                }
+                // Variants reset with the experiment: the previous one's keys do not exist on this one.
+                actions.setScannerValue('scope', { kind: 'experiment', experiment_id: experimentId, variants: null })
+                actions.rebuildExperimentContext()
+            },
+
             setScannerExperiment: ({ experimentId }) => {
                 // A failed rebuild would otherwise leave the previous experiment's context in place.
                 if (values.experimentContext && values.experimentContext.experiment.id !== experimentId) {
@@ -2476,7 +2565,7 @@ export const replayScannerLogic = kea<replayScannerLogicType>([
                 // survive the AI draft the same way it survives a fresh start, or a scanner started
                 // from an experiment would end up watching every visitor instead of the participants.
                 // A draft that named an experiment itself is fresher intent, so it wins.
-                const asExperimentScanner = experimentScannersEnabled()
+                const prefillMode = experimentPrefillMode()
                 const draftedExperiment = draftExperimentScope(goalDraft)
                 const linkedContext = values.linkedExperimentContext
                 const context = draftedExperiment ? null : linkedContext
@@ -2488,7 +2577,7 @@ export const replayScannerLogic = kea<replayScannerLogicType>([
                 }
                 const freeOnlyDraft = !!goalDraft.free_only
                 const base = newScanner(teamLogic.values.currentTeam?.name)
-                actions.resetScanner(context ? prefillScannerForExperiment(base, context, asExperimentScanner) : base)
+                actions.resetScanner(context ? prefillScannerForExperiment(base, context, prefillMode) : base)
                 const draftQuery = goalDraft.query as RecordingsQuery | undefined
                 // Applied as form values (not baked into the reset) so the draft persists like hand-edited
                 // input and survives a reload of the configure step.
@@ -2497,7 +2586,7 @@ export const replayScannerLogic = kea<replayScannerLogicType>([
                     goal: payload?.request.goal.trim() || null,
                     name: context ? experimentScannerName(goalDraft.name, context.experiment.name) : goalDraft.name,
                     description: goalDraft.description,
-                    ...(asExperimentScanner
+                    ...(prefillMode === 'experimentType'
                         ? draftScannerTypeAndConfig(goalDraft, draftedExperiment, context)
                         : legacyDraftTypeAndConfig(goalDraft)),
                     // The drafted session filter (when the goal mapped to real screens or events); the
@@ -2520,18 +2609,7 @@ export const replayScannerLogic = kea<replayScannerLogicType>([
                         : goalDraft.credit_limit != null
                           ? { credit_limit: goalDraft.credit_limit, credit_limit_enabled: true }
                           : {}),
-                    // The experiment type carries the experiment. Without it, the experiment the goal
-                    // named (or the one the wizard was entered from) stays legacy targeting.
-                    experiment_targeting: asExperimentScanner
-                        ? null
-                        : draftedExperiment
-                          ? {
-                                experiment_id: draftedExperiment.experimentId,
-                                variant: draftedExperiment.variants?.[0] ?? null,
-                            }
-                          : context
-                            ? buildExperimentTargeting(context)
-                            : null,
+                    ...draftedExperimentStore(prefillMode, draftedExperiment, context),
                 })
                 // Loads the experiment so the editor shows its name and variants, the same way it
                 // does for a scanner started from the experiment itself.
@@ -2593,7 +2671,7 @@ export const replayScannerLogic = kea<replayScannerLogicType>([
                     actions.setExperimentContext(null)
                 }
                 actions.resetScanner(
-                    context ? prefillScannerForExperiment(base, context, experimentScannersEnabled()) : base
+                    context ? prefillScannerForExperiment(base, context, experimentPrefillMode()) : base
                 )
             },
             discardScannerDraft: () => {
